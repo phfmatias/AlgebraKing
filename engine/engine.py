@@ -343,6 +343,9 @@ class Assumptions(object):
         self.cache = {}
         self.fixed = {}      # symbol -> EXPR value, from equalities such as d = -1
         self.ignored = []    # assumption nodes that could not be used
+        self.constraints = []  # relations between expressions (1 + d*x > 0, x < y): restrict verify's sample points
+        self.consOnly = []     # the constraints with no other effect: unused (and reported) outside verify
+        self.consUsed = False  # set by verify when it applied the constraints
         plain = Convert(None, 10)
         self.plain = plain
         for it in items or []:
@@ -423,15 +426,22 @@ class Assumptions(object):
                         self.addBound(sb, 'lo', v, strict)
                     else:
                         self.addProps(sb, {'real': True})
+                        self.constraints.append(node)
                 elif sa and sb is None:
                     v = self.numVal(b)
                     if v is not None:
                         self.addBound(sa, 'hi', v, strict)
                     else:
                         self.addProps(sa, {'real': True})
+                        self.constraints.append(node)
                 elif sa and sb:
                     self.addProps(sa, {'real': True})
                     self.addProps(sb, {'real': True})
+                    self.constraints.append(node)
+                elif self.numVal(a) is None or self.numVal(b) is None:
+                    # 1 + d*x > 0: no symbol to attach it to, verify uses it as a constraint
+                    self.constraints.append(node)
+                    self.consOnly.append(node)
                 else:
                     self.ignored.append(node)
                 return
@@ -3008,6 +3018,87 @@ class DomainMixin(object):
             out.append(c)
         return out
 
+    def constraintConds(self, field):
+        """Assumed relations between expressions as SymPy conditions g > 0 or g >= 0 (real field only)."""
+        if field != 'real' or not self.assume.constraints:
+            return []
+        out = []
+        for node in self.assume.constraints:
+            node = pinSyms(node, self.assume.fixed)
+            op = 'lt' if 'lt' in node else 'le'
+            try:
+                a, b = [self.cv.toSympy(t) for t in node[op]]
+                g = sp.expand(b - a)
+            except (MapleError, KeyError, TypeError, ValueError, IndexError, AttributeError):
+                self.assume.ignored.append(node)
+                continue
+            c = sp.StrictGreaterThan(g, 0) if op == 'lt' else sp.GreaterThan(g, 0)
+            if c is sp.true:
+                continue
+            if c is sp.false or not isRel(c):
+                self.assume.ignored.append(node)
+                continue
+            out.append(c)
+        self.assume.consUsed = True
+        return out
+
+    def impliedBy(self, c, cons):
+        """True when a domain condition follows from the constraints: c itself, or g > 0, g >= 0 or g <> 0
+        with g a product of constrained expressions (d*(d*x*y+x+y)+1 = (d*x+1)*(d*y+1))."""
+        if any(c == k for k in cons):
+            return True
+        pos = [k.lhs for k in cons if isinstance(k, sp.StrictGreaterThan)]
+        nonneg = pos + [k.lhs for k in cons if isinstance(k, sp.GreaterThan)]
+        if isinstance(c, sp.Ne):
+            g, mode = c.lhs - c.rhs, 'ne'
+        elif isinstance(c, (sp.StrictGreaterThan, sp.StrictLessThan)):
+            g, mode = c.gts - c.lts, 'gt'
+        elif isinstance(c, (sp.GreaterThan, sp.LessThan)):
+            g, mode = c.gts - c.lts, 'ge'
+        else:
+            return False
+        try:
+            coef, facs = sp.factor_list(sp.expand(g))
+        except (sp.PolynomialError, NotImplementedError, TypeError, ValueError):
+            return False
+        allowed = nonneg if mode == 'ge' else pos
+        sign = coef
+        for f, k in facs:
+            if f.is_positive:
+                continue
+            if any(sp.expand(f - h) == 0 for h in allowed):
+                continue
+            if any(sp.expand(f + h) == 0 for h in allowed):
+                sign = sign * (-1) ** k
+                continue
+            return False
+        if mode == 'ne':
+            return coef != 0
+        return bool(sign > 0)
+
+    def constraintRep(self, cons, d):
+        """Substitutions s = (u - b)/a with u > 0 for each strict constraint a*s + b > 0 (a <> 0 known): on the
+        constrained region s <-> u is one to one, so d = 0 for every u > 0 is a symbolic proof there."""
+        rep = []
+        for c in cons:
+            if not isinstance(c, sp.StrictGreaterThan):
+                continue
+            g = c.lhs
+            for s, v in rep:
+                g = g.subs(s, v)
+            for s in sorted(g.free_symbols & d.free_symbols, key=lambda t: t.name):
+                if not isSym(s) or isinstance(s, (sp.Dummy, IdxSym)) or any(s == t for t, _ in rep):
+                    continue
+                a = sp.diff(g, s)
+                if a.has(s) or a.is_nonzero is not True:
+                    continue
+                b = sp.expand(g - a * s)
+                if b.has(s):
+                    continue
+                rep.append((s, (sp.Dummy('u', positive=True) - b) / a))
+                break
+        return rep
+
     def strengthenRep(self, conds, field):
         """Symbols restricted by simple conditions (x > 0, x <> 0, ...) get those assumptions."""
         props = {}
@@ -3521,7 +3612,7 @@ class RigorMixin(object):
             if ex:
                 extra.append('{}: {}'.format(self.mText(c), ex))
         whole = 'all real numbers' if field == 'real' else 'all complex numbers'
-        if self.assume.props or self.assume.bounds:
+        if self.assume.props or self.assume.bounds or self.assume.constraints:
             whole = 'every value allowed by the assumptions'
 
         def side(cs):
@@ -3564,9 +3655,11 @@ class RigorMixin(object):
         start = time.time()
         okR, raws = timeLimited(5, lambda: (self.rawConds(rawL, field), self.rawConds(rawR, field)))
         cL, cR = raws if okR else ([], [])
-        rep = self.fieldRep([L, R] + cL + cR, field)
+        cons = self.constraintConds(field)
+        rep = self.fieldRep([L, R] + cL + cR + cons, field)
         L0, R0 = L.xreplace(rep), R.xreplace(rep)
         cL, cR = [c.xreplace(rep) for c in cL], [c.xreplace(rep) for c in cR]
+        cons = [c.xreplace(rep) for c in cons]
         out = {'field': field, 'notes': [], 'limitations': []}
         ok, sides = timeLimited(20, lambda: (self.prepareSide(L0, field, cL), self.prepareSide(R0, field, cR)))
         if not ok:
@@ -3578,6 +3671,10 @@ class RigorMixin(object):
             out['notes'] += i['notes']
             out['limitations'] += i['limits']
         condsL, condsR = iL['condList'], iR['condList']
+        if cons:
+            # conditions the assumed constraints already guarantee are not conditions of the result
+            condsL = [c for c in condsL if not self.impliedBy(c, cons)]
+            condsR = [c for c in condsR if not self.impliedBy(c, cons)]
         if sp.false in condsL or sp.false in condsR:
             bad = 'lhs' if sp.false in condsL else 'rhs'
             out.update({'verdict': 'undetermined', 'method': 'domain', 'conditions': []})
@@ -3599,9 +3696,19 @@ class RigorMixin(object):
         srep = self.strengthenRep(common, field)
         Ls, Rs = L1.xreplace(srep), R1.xreplace(srep)
         symEq, diff = self.symbolicZero(Ls - Rs)
+        if not symEq and cons:
+            crep = self.constraintRep([c.xreplace(srep) for c in cons], Ls - Rs)
+            if crep:
+                dc = Ls - Rs
+                for s, v in crep:
+                    dc = dc.subs(s, v)
+                if self.symbolicZero(dc)[0]:
+                    symEq, diff = True, sp.Integer(0)
         undecided = 'undecided' in (iL['status'], iR['status'])
         # a series of undecided convergence is not sampled: its numeric value could be meaningless
-        num = self.numericTest2(L1, R1, condsL, condsR, field) if not undecided else {'verdict': 'undetermined'}
+        # (the assumed constraints restrict the sample points of both sides)
+        num = (self.numericTest2(L1, R1, condsL + cons, condsR + cons, field) if not undecided
+               else {'verdict': 'undetermined'})
         syms = sorted({s for t in [L1, R1] + common for s in t.free_symbols if isSym(s)}, key=lambda s: s.name)
         method = 'symbolic' if symEq else 'numeric'
         if num['verdict'] == 'not_equal':
@@ -3752,7 +3859,8 @@ class RigorMixin(object):
         out.setdefault('method', 'numeric')
         out.setdefault('conditions', [])
         out.setdefault('limitations', [])
-        skipped = [exprText(n) for n in self.assume.ignored]
+        unused = self.assume.ignored + ([] if self.assume.consUsed else self.assume.consOnly)
+        skipped = [exprText(n) for n in unused]
         out['assumptions_used'] = [t for t in self.assumeTexts(opts) if t not in skipped]
         for t in skipped:
             out['limitations'].append('assumption ignored (form not supported): {}'.format(t))

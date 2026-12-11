@@ -2111,5 +2111,37 @@ class TestEqualityAssumptions(RigorBase):
         self.assertTrue(any('x+y = 1' in t for t in r['limitations']), r['limitations'])
 
 
+class TestConstraintAssumptions(RigorBase):
+    """1 + d*x > 0 used to be ignored, and verify answered not_equal with a witness outside the assumptions."""
+
+    LHS = 'ln(1 + d*(x + y + d*x*y))/d'
+    RHS = 'ln(1 + d*x)/d + ln(1 + d*y)/d'
+
+    def test_log_product_under_constraints(self):
+        r = self.rv(self.LHS, self.RHS, assume=['1 + d*x > 0', '1 + d*y > 0'])
+        self.assertEqual((r['verdict'], r['method']), ('equal', 'symbolic'), r)
+        self.assertEqual(r['conditions'], ['d <> 0'])
+        self.assertEqual(len(r['assumptions_used']), 2, r)
+        self.assertFalse(any('ignored' in t for t in r['limitations']), r['limitations'])
+
+    def test_without_constraints_the_domains_still_differ(self):
+        r = self.rv(self.LHS, self.RHS)
+        self.assertEqual(r['verdict'], 'not_equal', r)
+
+    def test_wrong_identity_is_still_caught(self):
+        r = self.rv('ln(x+y)', 'ln(x)+ln(y)', assume=['x + y > 0'])
+        self.assertEqual(r['verdict'], 'not_equal', r)
+        self.assertGreater(float(r['counterexample']['x']) + float(r['counterexample']['y']), 0)
+
+    def test_relation_between_symbols(self):
+        r = self.rv('sqrt(x-y)^2', 'x-y', assume=['x > y'])
+        self.assertEqual(r['verdict'], 'equal', r)
+
+    def test_complex_field_reports_it_ignored(self):
+        r = self.rv('x+y', 'y+x', field='complex', assume=['1 + d*x > 0'])
+        self.assertEqual(r['assumptions_used'], [])
+        self.assertTrue(any('ignored' in t for t in r['limitations']), r['limitations'])
+
+
 if __name__ == '__main__':
     unittest.main()

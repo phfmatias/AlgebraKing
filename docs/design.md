@@ -94,9 +94,13 @@ The engine is **stateless**. All session state travels in every request:
 `lt[0,x]` from `assume(x>0)`, or `{"fn":"type","args":[x,{"sym":"integer"}]}` from
 `assume(x::integer)`). `verify` also accepts `opts`. In `verify`, `check_step` and
 `check_solution` an equality `symbol = value` (`d = -1`) is substituted into the
-expressions before checking; an assumption of any other unsupported form (`x+y = 1`,
-`x <> 1`) is reported in `limitations` and left out of `assumptions_used`, never
-dropped silently. Because of this, Rust may kill
+expressions before checking. In `verify` (real field, scalar sides) an inequality between
+expressions (`1 + d*x > 0`, `x > y`) is a constraint: both sides' sample points must satisfy
+it, domain conditions it implies (`d*(d*x*y+x+y)+1 > 0` from the factors `d*x+1`, `d*y+1`)
+are dropped, and a strict constraint `a*s + b > 0` linear in a symbol `s` with `a <> 0` known
+is solved as `s = (u - b)/a`, `u > 0`, for a symbolic proof. An assumption of any other
+unsupported form (`x+y = 1`, `x <> 1`, or a constraint outside that `verify` path) is reported
+in `limitations` and left out of `assumptions_used`, never dropped silently. Because of this, Rust may kill
 and restart the engine at any time: each call has a timeout (env
 `ALGEBRAKING_TIMEOUT`, default 60 s); on timeout Rust kills the process, restarts it
 and reports `Error, (in name) computation timed out after N s`.
